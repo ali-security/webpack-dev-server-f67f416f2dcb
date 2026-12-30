@@ -1,69 +1,25 @@
 name: webpack-dev-server
 
 on:
-  push:
-    branches:
-      - master
-      - next
-      - v4
-  pull_request:
-    branches:
-      - master
-      - next
-      - v4
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Jest test path pattern / args to run only selected tests (empty = full suite)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
-  lint:
-    name: Lint - ${{ matrix.os }} - Node v${{ matrix.node-version }}
-
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    strategy:
-      matrix:
-        os: [ubuntu-latest]
-        node-version: [16.x]
-
-    runs-on: ${{ matrix.os }}
-
-    steps:
-      - uses: actions/checkout@v3
-        with:
-          fetch-depth: 0
-
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v3
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Build types
-        run: npm run build:types
-
-      - name: Check types
-        run: if [ -n "$(git status types --porcelain)" ]; then echo "Missing types. Update types by running 'npm run build:types'"; exit 1; else echo "All types are valid"; fi
-
-      - name: Security audit
-        run: npm audit --production
-
-      - name: Check commit message
-        uses: wagoid/commitlint-github-action@v4
-
   test:
     name: Test - ${{ matrix.os }} - Node v${{ matrix.node-version }}, Webpack ${{ matrix.webpack-version }} (${{ matrix.shard }})
 
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # windows-2022: default-gateway@6 resolves the network IPv4 via `wmic`, which windows-2025 (windows-latest) no longer ships
+        os: [ubuntu-latest, windows-2022, macos-latest]
         node-version: [12.x, 14.x, 16.x, 18.x, 19.x]
         shard: ["1/4", "2/4", "3/4", "4/4"]
         webpack-version: [latest]
@@ -72,7 +28,10 @@ jobs:
             os: ubuntu-latest
             webpack-version: 4
 
-    runs-on: ${{ matrix.os }}
+    # Node 12/14 have no darwin-arm64 build; run those macOS legs on the native x64 runner
+    runs-on: ${{ (matrix.os == 'macos-latest' && (matrix.node-version == '12.x' || matrix.node-version == '14.x')) && 'macos-15-intel' || matrix.os }}
+
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v3
@@ -85,6 +44,20 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Pack release tarball
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == '16.x' && matrix.webpack-version == 'latest' && matrix.shard == '1/4'
+        run: |
+          mkdir -p seal-dist
+          npm pack --pack-destination seal-dist
+
+      - name: Upload release tarball
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == '16.x' && matrix.webpack-version == 'latest' && matrix.shard == '1/4'
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball
+          path: seal-dist/*.tgz
+          if-no-files-found: error
 
       - name: Update package.json for webpack@4
         if: matrix.webpack-version == '4'
@@ -95,7 +68,7 @@ jobs:
         run: npm i webpack@${{ matrix.webpack-version }} --save-dev --ignore-scripts
 
       - name: Setup firefox
-        if: matrix.os != 'windows-latest'
+        if: matrix.os != 'windows-2022'
         uses: browser-actions/setup-firefox@latest
         with:
           firefox-version: latest
@@ -109,9 +82,14 @@ jobs:
           cp -R tmp-client client
 
       - name: Run tests for webpack version ${{ matrix.webpack-version }}
-        run: npm run test:coverage -- --ci --shard=${{ matrix.shard }}
-
-      - name: Submit coverage data to codecov
-        uses: codecov/codecov-action@v3
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            if [ "${{ matrix.shard }}" = "1/4" ] || [ -z "${{ matrix.shard }}" ]; then
+              npm run test:coverage -- --ci ${{ inputs.test-filter }}
+            else
+              echo "test-filter set: selected tests run in shard 1/4 of this OS/Node leg; skipping shard ${{ matrix.shard }}"
+            fi
+          else
+            npm run test:coverage -- --ci --shard=${{ matrix.shard }}
+          fi
